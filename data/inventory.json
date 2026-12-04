@@ -48,7 +48,7 @@
       "/cars/1994-ford-f-150-rna43807/IMG_6284.JPG",
       "/cars/1994-ford-f-150-rna43807/IMG_6282.JPG"
     ],
-    "status": "available"
+    "status": "sold"
   },
   {
     "id": "2000-gmc-sierra-yz181805",
@@ -624,7 +624,7 @@
       "/cars/2011-nissan-juke-bt008831/IMG_4480.JPG",
       "/cars/2011-nissan-juke-bt008831/IMG_4481.JPG"
     ],
-    "status": "available"
+    "status": "sold"
   },
   {
     "id": "2015-nissan-juke-ft502298",
@@ -759,7 +759,7 @@
       "/cars/2016-dodge-ram-3500-gg258971/IMG_4327.JPG",
       "/cars/2016-dodge-ram-3500-gg258971/IMG_4328.JPG"
     ],
-    "status": "available"
+    "status": "sold"
   },
   {
     "id": "2013-gmc-sierra-df120458",
@@ -1059,7 +1059,7 @@
       "/cars/2001-saturn-ls1-1y551665/IMG_3627.JPG",
       "/cars/2001-saturn-ls1-1y551665/IMG_3629.JPG"
     ],
-    "status": "available"
+    "status": "sold"
   },
   {
     "id": "2018-chevrolet-colorado-j1161424",
@@ -1136,7 +1136,7 @@
       "/cars/2018-chevrolet-silverado-jg577528/IMG_3434 2.JPG",
       "/cars/2018-chevrolet-silverado-jg577528/IMG_3435 2.JPG"
     ],
-    "status": "available"
+    "status": "sold"
   },
   {
     "id": "2015-chevrolet-silverado-ff504396",
@@ -1238,7 +1238,7 @@
       "/cars/2018-chevrolet-camaro-j0125773/IMG_3363.JPG",
       "/cars/2018-chevrolet-camaro-j0125773/IMG_3364.JPG"
     ],
-    "status": "available"
+    "status": "sold"
   },
   {
     "id": "2015-chevrolet-impala-f9153422",
@@ -1964,7 +1964,7 @@
       "/cars/2015-ford-f-350-fec32879/PXL_20260430_183342330 2.JPG",
       "/cars/2015-ford-f-350-fec32879/PXL_20260430_183508554 2.JPG"
     ],
-    "status": "available"
+    "status": "sold"
   },
   {
     "id": "2015-ford-f-150-fke38687",
@@ -2279,7 +2279,7 @@
       "/cars/1994-gmc-sierra-rz560966/PXL_20260423_201907087.JPG",
       "/cars/1994-gmc-sierra-rz560966/PXL_20260423_201919606.JPG"
     ],
-    "status": "available"
+    "status": "sold"
   },
   {
     "id": "2004-chevrolet-silverado-41337270",
@@ -2404,7 +2404,7 @@
       "/cars/2015-chevrolet-silverado-fg475866/IMG_2140.jpeg",
       "/cars/2015-chevrolet-silverado-fg475866/IMG_2141.jpg"
     ],
-    "status": "available"
+    "status": "sold"
   },
   {
     "id": "2010-toyota-tacoma-az711159",
@@ -2477,7 +2477,7 @@
       "/cars/2014-jeep-wrangler-el304824/IMG_1787.jpeg",
       "/cars/2014-jeep-wrangler-el304824/IMG_1788.jpeg"
     ],
-    "status": "available"
+    "status": "sold"
   },
   {
     "id": "2003-chevrolet-silverado-3z212241",
@@ -2751,7 +2751,7 @@
       "/cars/1999-chevrolet-tahoe-xg216263/4595755168522215631.JPG",
       "/cars/1999-chevrolet-tahoe-xg216263/1732624747300584253.JPG"
     ],
-    "status": "available",
+    "status": "sold",
     "location": "Palma Vista"
   },
   {
@@ -3145,7 +3145,7 @@
       "/cars/2013-gmc-sierra-366324/7291537330220740306.JPG",
       "/cars/2013-gmc-sierra-366324/1799523655322455722.JPG"
     ],
-    "status": "available",
+    "status": "sold",
     "location": "Palma Vista"
   },
   {
@@ -3504,7 +3504,7 @@
                "/cars/2020-gmc-acadia-lz107646/1605004243072109140.JPG",
                "/cars/2020-gmc-acadia-lz107646/1836404465681540943.JPG"
   ],
-    "status": "available",
+    "status": "sold",
     "location": "Veterans Blvd"
   },
   {
@@ -3799,7 +3799,7 @@
     "color": "White",
     "images": ["/cars/2019-chevrolet-silverado-kz151447/2019-chevrolet-silverado-kz151447.JPG"
   ],
-    "status": "available",
+    "status": "sold",
     "location": "Palma Vista"
   },
   {
@@ -3938,7 +3938,7 @@
                "/cars/2019-chevrolet-silverado-kz106359/8841761832491715747.JPG",
                "/cars/2019-chevrolet-silverado-kz106359/3688543842550381290.JPG"
   ],
-    "status": "available",
+    "status": "sold",
     "location":"Palma Vista"
   },
   {
@@ -4360,7 +4360,7 @@
                  "/cars/2020-chevrolet-silverado-lf218925/3787101223198215425.JPG",
                  "/cars/2020-chevrolet-silverado-lf218925/4792121164718163139.JPG"
     ],
-      "status": "available"
+      "status": "sold"
     },
     {
       "id": "2017-ford-f-150-hkd34138",
@@ -4407,7 +4407,7 @@
                  "/cars/2019-ford-f-150-kke52380/5812003230905676548.JPG",
                  "/cars/2019-ford-f-150-kke52380/674599413602338471.JPG"
     ],
-      "status": "available"
+      "status": "sold"
     },
     {
       "id": "2020-ford-f-250-led11522",
@@ -4477,7 +4477,7 @@
                  "/cars/2018-ford-f-150-jkf42300/2630020079422101361.JPG",
                  "/cars/2018-ford-f-150-jkf42300/3552171202648956800.JPG"
     ],
-      "status": "available"
+      "status": "sold"
     },
     {
       "id": "2010-chevrolet-colorado-a8145670",
@@ -4555,7 +4555,7 @@
         "/cars/2015-chevrolet-malibu-ff308214/31911.JPG",
         "/cars/2015-chevrolet-malibu-ff308214/31912.JPG"
       ],
-      "status": "available"
+      "status": "sold"
     },
     {
       "id": "2019-nissan-frontier-kn883020",
@@ -4678,7 +4678,7 @@
         "/cars/2019-jeep-grand-cherokee-kc608766/PXL_20260402_164942703.MP.JPG",
         "/cars/2019-jeep-grand-cherokee-kc608766/PXL_20260402_191030597.JPG"
       ],
-      "status": "sold"
+      "status": "available"
     },
     {
       "id": "2021-dodge-ram-2500-mg545186",
@@ -4703,7 +4703,7 @@
         "/cars/2021-dodge-ram-2500-mg545186/32547.JPG",
         "/cars/2021-dodge-ram-2500-mg545186/32548.JPG"
       ],
-      "status": "available"
+      "status": "sold"
     },
     {
       "id": "2014-chevrolet-silverado-ez290825",
@@ -5020,7 +5020,7 @@
       "/cars/2019-chevrolet-express-k1179370/IMG_2942.JPG",
       "/cars/2019-chevrolet-express-k1179370/IMG_2944.JPG"
     ],
-    "status": "available"
+    "status": "sold"
   },
   {
     "id": "2016-chrysler-200-gn160613",
