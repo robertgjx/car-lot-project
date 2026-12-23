@@ -5,13 +5,20 @@ import Link from "next/link";
 import { vehicles } from "@/app/lib/vehicles";
 import { useLang } from "@/app/lib/LanguageContext";
 
+/* =========================================================
+   Types
+   ========================================================= */
 interface NHTSAResult { Variable: string; Value: string | null; }
 interface DecodedVehicle {
   year: string; make: string; model: string; trim: string;
   engine: string; bodyStyle: string; driveType: string;
   transmission: string; doors: string; fuel: string;
 }
+type Mode = "idle" | "camera" | "photo" | "ocr" | "manual" | "loading" | "result" | "error";
 
+/* =========================================================
+   NHTSA
+   ========================================================= */
 function parseNHTSA(results: NHTSAResult[]): DecodedVehicle {
   const get = (label: string) => results.find((r) => r.Variable === label)?.Value || "";
   return {
@@ -22,17 +29,187 @@ function parseNHTSA(results: NHTSAResult[]): DecodedVehicle {
   };
 }
 
-function extractVIN(text: string): string | null {
-  // VINs are 17 chars, only A-H, J-N, P-Z, 0-9 (no I, O, Q)
-  const cleaned = text.toUpperCase().replace(/[^A-HJ-NPR-Z0-9]/g, " ");
-  const matches = cleaned.match(/[A-HJ-NPR-Z0-9]{17}/g);
-  if (matches && matches.length > 0) return matches[0];
-  return null;
+/* =========================================================
+   VIN check digit (position 9). Lets us reject misreads
+   instead of looking up the wrong vehicle.
+   ========================================================= */
+const VIN_VALUES: Record<string, number> = {
+  A: 1, B: 2, C: 3, D: 4, E: 5, F: 6, G: 7, H: 8,
+  J: 1, K: 2, L: 3, M: 4, N: 5, P: 7, R: 9,
+  S: 2, T: 3, U: 4, V: 5, W: 6, X: 7, Y: 8, Z: 9,
+};
+const VIN_WEIGHTS = [8, 7, 6, 5, 4, 3, 2, 10, 0, 9, 8, 7, 6, 5, 4, 3, 2];
+const VIN_CHARS = /^[A-HJ-NPR-Z0-9]{17}$/;
+
+function isValidVIN(vin: string): boolean {
+  if (!VIN_CHARS.test(vin)) return false;
+  let sum = 0;
+  for (let i = 0; i < 17; i++) {
+    const c = vin[i];
+    const v = /[0-9]/.test(c) ? Number(c) : VIN_VALUES[c];
+    if (v === undefined) return false;
+    sum += v * VIN_WEIGHTS[i];
+  }
+  const r = sum % 11;
+  return vin[8] === (r === 10 ? "X" : String(r));
 }
 
+// Position 10 is the model year, which can never be U, Z or 0
+function plausible(vin: string): boolean {
+  return VIN_CHARS.test(vin) && !/[UZ0]/.test(vin[9]);
+}
+
+// VINs never contain I, O or Q, so those are always misreads of 1 / 0
+function normalize(t: string) {
+  return t.toUpperCase().replace(/[OQ]/g, "0").replace(/I/g, "1");
+}
+
+// Pull possible VINs out of messy OCR text, best candidates first:
+//  tier 1: a single word that is exactly 17 characters
+//  tier 2: neighbouring words that add up to 17 (OCR split the VIN)
+//  tier 3: a 17 character window inside an 18-20 character word (junk stuck on)
+function vinCandidates(text: string): string[][] {
+  const t1: string[] = [], t2: string[] = [], t3: string[] = [];
+  for (const line of text.split(/\n/)) {
+    const words = line.toUpperCase().split(/[^A-Z0-9]+/).filter(Boolean)
+      .filter((w) => w !== "VIN" && w !== "V1N")
+      .map(normalize);
+    for (let i = 0; i < words.length; i++) {
+      const w = words[i];
+      if (w.length === 17) t1.push(w);
+      if (w.length >= 18 && w.length <= 20) {
+        for (let k = 0; k + 17 <= w.length; k++) t3.push(w.slice(k, k + 17));
+      }
+      let joined = w;
+      for (let j = i + 1; j < words.length && joined.length < 17; j++) {
+        joined += words[j];
+        if (joined.length === 17) t2.push(joined);
+      }
+    }
+  }
+  return [t1, t2, t3];
+}
+
+// Returns a verified VIN, or a best guess the user can fix by hand
+function findVIN(text: string): { vin: string; verified: boolean } | null {
+  const [t1, t2, t3] = vinCandidates(text);
+  for (const c of [...t1, ...t2, ...t3]) if (plausible(c) && isValidVIN(c)) return { vin: c, verified: true };
+  const guess = [...t1, ...t2].find((c) => VIN_CHARS.test(c));
+  return guess ? { vin: guess, verified: false } : null;
+}
+
+// Barcodes on imported cars often start with an extra "I"
+function cleanBarcode(text: string): string | null {
+  let t = text.toUpperCase().replace(/[^A-Z0-9]/g, "");
+  if (t.length === 18 && t.startsWith("I")) t = t.slice(1);
+  if (VIN_CHARS.test(t)) return t;
+  const m = t.match(/[A-HJ-NPR-Z0-9]{17}/);
+  return m ? m[0] : null;
+}
+
+/* =========================================================
+   Image helpers
+   ========================================================= */
+// Map the on-screen guide box onto the real video pixels (video uses object-cover)
+function guideRectInVideo(video: HTMLVideoElement, box: HTMLElement) {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const vr = video.getBoundingClientRect();
+  const br = box.getBoundingClientRect();
+  const scale = Math.max(vr.width / vw, vr.height / vh);
+  const offX = (vw * scale - vr.width) / 2;
+  const offY = (vh * scale - vr.height) / 2;
+  const pad = 0.15; // grab a little extra around the box
+  const bw = br.width * (1 + pad), bh = br.height * (1 + pad * 3);
+  const bx = br.left - vr.left - (bw - br.width) / 2;
+  const by = br.top - vr.top - (bh - br.height) / 2;
+  const x = Math.max(0, (bx + offX) / scale);
+  const y = Math.max(0, (by + offY) / scale);
+  return {
+    x, y,
+    w: Math.min(vw - x, bw / scale),
+    h: Math.min(vh - y, bh / scale),
+  };
+}
+
+// Grayscale + contrast stretch, optionally a hard black/white threshold
+function prepForOCR(src: HTMLCanvasElement, threshold: boolean, targetWidth = 1600): HTMLCanvasElement {
+  const scale = Math.min(4, Math.max(1, targetWidth / src.width));
+  const c = document.createElement("canvas");
+  c.width = Math.round(src.width * scale);
+  c.height = Math.round(src.height * scale);
+  const ctx = c.getContext("2d", { willReadFrequently: true })!;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(src, 0, 0, c.width, c.height);
+  const img = ctx.getImageData(0, 0, c.width, c.height);
+  const d = img.data;
+  const hist = new Array(256).fill(0);
+  for (let i = 0; i < d.length; i += 4) {
+    const g = (d[i] * 299 + d[i + 1] * 587 + d[i + 2] * 114) / 1000;
+    d[i] = g; hist[g | 0]++;
+  }
+  // contrast stretch using 2nd and 98th percentile
+  const total = c.width * c.height;
+  let lo = 0, hi = 255, acc = 0;
+  for (let i = 0; i < 256; i++) { acc += hist[i]; if (acc > total * 0.02) { lo = i; break; } }
+  acc = 0;
+  for (let i = 255; i >= 0; i--) { acc += hist[i]; if (acc > total * 0.02) { hi = i; break; } }
+  const range = Math.max(1, hi - lo);
+  // Otsu threshold
+  let t = 128;
+  if (threshold) {
+    let sum = 0; for (let i = 0; i < 256; i++) sum += i * hist[i];
+    let sumB = 0, wB = 0, best = 0;
+    for (let i = 0; i < 256; i++) {
+      wB += hist[i]; if (!wB) continue;
+      const wF = total - wB; if (!wF) break;
+      sumB += i * hist[i];
+      const mB = sumB / wB, mF = (sum - sumB) / wF;
+      const between = wB * wF * (mB - mF) ** 2;
+      if (between > best) { best = between; t = i; }
+    }
+  }
+  for (let i = 0; i < d.length; i += 4) {
+    let g = d[i];
+    if (threshold) g = g > t ? 255 : 0;
+    else g = Math.max(0, Math.min(255, ((g - lo) * 255) / range));
+    d[i] = d[i + 1] = d[i + 2] = g;
+  }
+  ctx.putImageData(img, 0, 0);
+  return c;
+}
+
+function cropCanvas(source: CanvasImageSource, x: number, y: number, w: number, h: number) {
+  const c = document.createElement("canvas");
+  c.width = Math.round(w); c.height = Math.round(h);
+  c.getContext("2d")!.drawImage(source, x, y, w, h, 0, 0, c.width, c.height);
+  return c;
+}
+
+// Wait for React to mount a <video> after switching modes
+async function waitForRef<T>(ref: { current: T | null }): Promise<T | null> {
+  for (let i = 0; i < 40; i++) {
+    if (ref.current) return ref.current;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return ref.current;
+}
+
+function loadImage(file: File): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = reject;
+    img.src = URL.createObjectURL(file);
+  });
+}
+
+/* =========================================================
+   Page
+   ========================================================= */
 export default function ScanPage() {
   const { lang } = useLang();
-  const [mode, setMode] = useState<"idle" | "camera" | "photo" | "ocr" | "manual" | "loading" | "result" | "error">("idle");
+  const en = lang === "en";
+  const [mode, setMode] = useState<Mode>("idle");
   const [vin, setVin] = useState("");
   const [manualInput, setManualInput] = useState("");
   const [decoded, setDecoded] = useState<DecodedVehicle | null>(null);
@@ -40,176 +217,335 @@ export default function ScanPage() {
   const [ocrProgress, setOcrProgress] = useState(0);
   const [ocrStatus, setOcrStatus] = useState("");
   const [capturedImage, setCapturedImage] = useState<string | null>(null);
+  const [torchOn, setTorchOn] = useState(false);
+  const [torchAvailable, setTorchAvailable] = useState(false);
+  const [scanHint, setScanHint] = useState("");
+
   const videoRef = useRef<HTMLVideoElement>(null);
   const photoVideoRef = useRef<HTMLVideoElement>(null);
+  const scanBoxRef = useRef<HTMLDivElement>(null);
+  const photoBoxRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
-  const photoStreamRef = useRef<MediaStream | null>(null);
   const scanningRef = useRef(false);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastReadRef = useRef<string>("");
+  const ocrWorkerRef = useRef<any>(null);
+  const ocrWorkerPromise = useRef<Promise<any> | null>(null);
 
   const txt = {
-    title: lang === "en" ? "VIN Scanner" : "Escáner de VIN",
-    subtitle: lang === "en" ? "Scan a barcode, snap a photo, or type the VIN." : "Escanea un código, toma una foto o escribe el VIN.",
-    scanBtn: lang === "en" ? "Scan Barcode" : "Escanear Código de Barras",
-    photoBtn: lang === "en" ? "Snap VIN Photo" : "Tomar Foto del VIN",
-    manualBtn: lang === "en" ? "Enter VIN Manually" : "Ingresar VIN Manual",
-    placeholder: lang === "en" ? "Enter 17-character VIN..." : "Ingresa el VIN de 17 caracteres...",
-    lookupBtn: lang === "en" ? "Look Up Vehicle" : "Buscar Vehículo",
-    inInventory: lang === "en" ? "✅ We have this vehicle in stock!" : "✅ ¡Tenemos este vehículo en inventario!",
-    notInventory: lang === "en" ? "This vehicle is not currently in our inventory." : "Este vehículo no está en nuestro inventario actualmente.",
-    viewListing: lang === "en" ? "View Our Listing →" : "Ver Nuestro Listado →",
-    tryAnother: lang === "en" ? "Scan Another" : "Escanear Otro",
-    back: lang === "en" ? "← Back" : "← Regresar",
-    scanning: lang === "en" ? "Point camera at the VIN barcode" : "Apunta la cámara al código de barras del VIN",
-    photoPrompt: lang === "en" ? "Point camera at the VIN number and tap Capture" : "Apunta la cámara al número VIN y toca Capturar",
-    captureBtn: lang === "en" ? "📸 Capture" : "📸 Capturar",
-    loading: lang === "en" ? "Looking up vehicle..." : "Buscando vehículo...",
-    cancel: lang === "en" ? "Cancel" : "Cancelar",
-    readingVin: lang === "en" ? "Reading VIN from photo..." : "Leyendo VIN de la foto...",
-    tip: lang === "en" ? "Tip" : "Consejo",
-    tipText: lang === "en"
-      ? "VIN barcode is on the driver's door jamb sticker or bottom of the windshield."
-      : "El código de barras VIN está en la pegatina del pilar de la puerta del conductor.",
+    title: en ? "VIN Scanner" : "Escáner de VIN",
+    subtitle: en ? "Scan a barcode, snap a photo, or type the VIN." : "Escanea un código, toma una foto o escribe el VIN.",
+    scanBtn: en ? "Scan Barcode" : "Escanear Código de Barras",
+    photoBtn: en ? "Snap VIN Photo" : "Tomar Foto del VIN",
+    manualBtn: en ? "Enter VIN Manually" : "Ingresar VIN Manual",
+    placeholder: en ? "Enter 17-character VIN..." : "Ingresa el VIN de 17 caracteres...",
+    lookupBtn: en ? "Look Up Vehicle" : "Buscar Vehículo",
+    inInventory: en ? "✅ We have this vehicle in stock!" : "✅ ¡Tenemos este vehículo en inventario!",
+    notInventory: en ? "This vehicle is not currently in our inventory." : "Este vehículo no está en nuestro inventario actualmente.",
+    viewListing: en ? "View Our Listing →" : "Ver Nuestro Listado →",
+    tryAnother: en ? "Scan Another" : "Escanear Otro",
+    back: en ? "← Back" : "← Regresar",
+    scanning: en ? "Fill the box with the barcode and hold steady" : "Llena el cuadro con el código de barras y no te muevas",
+    photoPrompt: en ? "Line up the VIN inside the box, then tap Capture" : "Alinea el VIN dentro del cuadro y toca Capturar",
+    captureBtn: en ? "📸 Capture" : "📸 Capturar",
+    useCameraApp: en ? "Use my camera app instead" : "Usar la app de cámara",
+    loading: en ? "Looking up vehicle..." : "Buscando vehículo...",
+    cancel: en ? "Cancel" : "Cancelar",
+    torch: en ? "Flashlight" : "Linterna",
+    tip: en ? "Tip" : "Consejo",
+    tipText: en
+      ? "The VIN barcode is on the driver's door jamb sticker. The VIN plate is at the bottom of the windshield on the driver's side."
+      : "El código de barras del VIN está en la etiqueta del marco de la puerta del conductor. La placa del VIN está abajo del parabrisas del lado del conductor.",
+    slowHint: en
+      ? "Not catching it? Move a little closer or farther, turn on the flashlight, or avoid glare."
+      : "¿No lo detecta? Acércate o aléjate un poco, prende la linterna o evita el reflejo.",
+    checkGuess: en
+      ? "We read this from the photo but couldn't fully confirm it. Check it against the vehicle and fix any wrong characters."
+      : "Leímos esto de la foto pero no pudimos confirmarlo. Compáralo con el vehículo y corrige cualquier error.",
   };
 
+  /* ---------- camera ---------- */
   const stopCamera = useCallback(() => {
     scanningRef.current = false;
+    if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null; }
+    if (hintTimerRef.current) { clearTimeout(hintTimerRef.current); hintTimerRef.current = null; }
     if (streamRef.current) { streamRef.current.getTracks().forEach((t) => t.stop()); streamRef.current = null; }
     if (videoRef.current) videoRef.current.srcObject = null;
-  }, []);
-
-  const stopPhotoCamera = useCallback(() => {
-    if (photoStreamRef.current) { photoStreamRef.current.getTracks().forEach((t) => t.stop()); photoStreamRef.current = null; }
     if (photoVideoRef.current) photoVideoRef.current.srcObject = null;
+    setTorchOn(false);
+    setTorchAvailable(false);
+    setScanHint("");
   }, []);
 
-  useEffect(() => () => { stopCamera(); stopPhotoCamera(); }, [stopCamera, stopPhotoCamera]);
+  useEffect(() => () => {
+    stopCamera();
+    ocrWorkerRef.current?.terminate?.();
+  }, [stopCamera]);
 
-  // --- BARCODE SCANNER ---
+  async function openCamera(video: HTMLVideoElement) {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        facingMode: { ideal: "environment" },
+        width: { ideal: 1920 },
+        height: { ideal: 1080 },
+      },
+      audio: false,
+    });
+    streamRef.current = stream;
+    video.srcObject = stream;
+    video.setAttribute("playsinline", "true");
+    await video.play();
+
+    // Continuous autofocus + flashlight where the phone supports it (mostly Android Chrome)
+    const track = stream.getVideoTracks()[0];
+    const caps: any = track.getCapabilities?.() || {};
+    if (Array.isArray(caps.focusMode) && caps.focusMode.includes("continuous")) {
+      try { await track.applyConstraints({ advanced: [{ focusMode: "continuous" } as any] }); } catch {}
+    }
+    if (caps.torch) setTorchAvailable(true);
+  }
+
+  async function toggleTorch() {
+    const track = streamRef.current?.getVideoTracks()[0];
+    if (!track) return;
+    try {
+      await track.applyConstraints({ advanced: [{ torch: !torchOn } as any] });
+      setTorchOn(!torchOn);
+    } catch {}
+  }
+
+  /* ---------- barcode reader ---------- */
+  async function makeBarcodeReader(): Promise<(src: HTMLCanvasElement) => Promise<string | null>> {
+    // 1) Native BarcodeDetector (Android Chrome). Fast and very accurate.
+    const BD = (window as any).BarcodeDetector;
+    if (BD) {
+      try {
+        const supported: string[] = await BD.getSupportedFormats();
+        const wanted = ["code_39", "code_128", "data_matrix", "qr_code", "pdf417"].filter((f) => supported.includes(f));
+        if (wanted.length) {
+          const detector = new BD({ formats: wanted });
+          return async (canvas) => {
+            const codes = await detector.detect(canvas);
+            for (const c of codes) { const v = cleanBarcode(c.rawValue || ""); if (v) return v; }
+            return null;
+          };
+        }
+      } catch {}
+    }
+
+    // 2) zxing fallback (iPhone Safari). Only look for formats VINs actually use.
+    const { BrowserMultiFormatReader } = await import("@zxing/browser");
+    const { DecodeHintType, BarcodeFormat } = await import("@zxing/library");
+    const hints = new Map();
+    hints.set(DecodeHintType.POSSIBLE_FORMATS, [
+      BarcodeFormat.CODE_39, BarcodeFormat.CODE_128, BarcodeFormat.DATA_MATRIX, BarcodeFormat.QR_CODE, BarcodeFormat.PDF_417,
+    ]);
+    hints.set(DecodeHintType.TRY_HARDER, true);
+    const reader = new BrowserMultiFormatReader(hints);
+    return async (canvas) => {
+      try {
+        // NOTE: decodeFromCanvas is synchronous and THROWS when nothing is found
+        const result = reader.decodeFromCanvas(canvas);
+        return cleanBarcode(result.getText());
+      } catch {
+        return null;
+      }
+    };
+  }
+
   async function startCamera() {
     setMode("camera");
     setErrorMsg("");
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 } }, audio: false,
-      });
-      streamRef.current = stream;
-      if (!videoRef.current) throw new Error("No video element");
-      videoRef.current.srcObject = stream;
-      videoRef.current.setAttribute("playsinline", "true");
-      await videoRef.current.play();
+    lastReadRef.current = "";
+    const video = await waitForRef(videoRef);
+    if (!video) return;
 
-      try {
-        const { BrowserMultiFormatReader } = await import("@zxing/browser") as any;
-        const reader = new BrowserMultiFormatReader();
-        scanningRef.current = true;
-        const tick = () => {
-          if (!scanningRef.current || !videoRef.current || !canvasRef.current) return;
-          const video = videoRef.current;
-          const canvas = canvasRef.current;
-          if (video.readyState < 2) { requestAnimationFrame(tick); return; }
-          canvas.width = video.videoWidth; canvas.height = video.videoHeight;
-          const ctx = canvas.getContext("2d");
-          if (!ctx) return;
-          ctx.drawImage(video, 0, 0);
-          reader.decodeFromCanvas(canvas)
-            .then((result: any) => {
-              if (!scanningRef.current) return;
-              const extracted = result.getText().replace(/^I/, "").trim().toUpperCase();
-              if (extracted.length === 17) { stopCamera(); lookupVIN(extracted); }
-              else requestAnimationFrame(tick);
-            })
-            .catch(() => { if (scanningRef.current) requestAnimationFrame(tick); });
-        };
-        requestAnimationFrame(tick);
-      } catch {
-        stopCamera();
-        setMode("manual");
-        setErrorMsg(lang === "en" ? "Barcode scanning unavailable. Enter VIN manually." : "Escaneo no disponible. Ingresa el VIN manualmente.");
-      }
-    } catch (e: any) {
+    try {
+      await openCamera(video);
+    } catch {
       stopCamera();
-      setErrorMsg(lang === "en"
+      setErrorMsg(en
         ? "Camera access denied. Go to Settings → Safari → Camera → Allow."
         : "Acceso denegado. Ve a Configuración → Safari → Cámara → Permitir.");
       setMode("error");
+      return;
     }
+
+    let decode: (c: HTMLCanvasElement) => Promise<string | null>;
+    try {
+      decode = await makeBarcodeReader();
+    } catch {
+      stopCamera();
+      setMode("manual");
+      setErrorMsg(en ? "Barcode scanning unavailable. Enter VIN manually." : "Escaneo no disponible. Ingresa el VIN manualmente.");
+      return;
+    }
+
+    scanningRef.current = true;
+    hintTimerRef.current = setTimeout(() => setScanHint(txt.slowHint), 8000);
+    let frame = 0;
+
+    const tick = async () => {
+      if (!scanningRef.current || !videoRef.current) return;
+      const v = videoRef.current;
+      if (v.readyState >= 2 && v.videoWidth) {
+        frame++;
+        // Alternate between the guide box area (sharper, faster) and the full frame
+        let canvas: HTMLCanvasElement;
+        if (frame % 3 !== 0 && scanBoxRef.current) {
+          const r = guideRectInVideo(v, scanBoxRef.current);
+          canvas = cropCanvas(v, r.x, r.y, r.w, r.h);
+        } else {
+          canvas = cropCanvas(v, 0, 0, v.videoWidth, v.videoHeight);
+        }
+        const found = await decode(canvas);
+        if (found && scanningRef.current) {
+          // Accept right away if the check digit passes. Otherwise need the same read twice.
+          if (isValidVIN(found) || lastReadRef.current === found) {
+            if (navigator.vibrate) navigator.vibrate(80);
+            stopCamera();
+            lookupVIN(found);
+            return;
+          }
+          lastReadRef.current = found;
+        }
+      }
+      if (scanningRef.current) timerRef.current = setTimeout(tick, 120);
+    };
+    tick();
   }
 
-  // --- PHOTO / OCR ---
+  /* ---------- OCR ---------- */
+  function getOcrWorker() {
+    if (ocrWorkerRef.current) return Promise.resolve(ocrWorkerRef.current);
+    if (ocrWorkerPromise.current) return ocrWorkerPromise.current;
+    ocrWorkerPromise.current = (async () => {
+      const Tesseract = await import("tesseract.js");
+      const worker = await Tesseract.createWorker("eng", 1, {
+        logger: (m: any) => {
+          if (m.status === "recognizing text") setOcrProgress(Math.round(30 + m.progress * 70));
+        },
+      });
+      await worker.setParameters({
+        tessedit_char_whitelist: "ABCDEFGHJKLMNPRSTUVWXYZ0123456789",
+        tessedit_pageseg_mode: Tesseract.PSM.SINGLE_LINE,
+        preserve_interword_spaces: "0",
+      } as any);
+      ocrWorkerRef.current = worker;
+      return worker;
+    })();
+    return ocrWorkerPromise.current;
+  }
+
   async function startPhotoCamera() {
     setMode("photo");
     setCapturedImage(null);
     setErrorMsg("");
+    getOcrWorker().catch(() => {}); // start loading the text reader in the background
+    const video = await waitForRef(photoVideoRef);
+    if (!video) return;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 } }, audio: false,
-      });
-      photoStreamRef.current = stream;
-      if (!photoVideoRef.current) throw new Error("No video element");
-      photoVideoRef.current.srcObject = stream;
-      photoVideoRef.current.setAttribute("playsinline", "true");
-      await photoVideoRef.current.play();
+      await openCamera(video);
     } catch {
-      stopPhotoCamera();
-      setErrorMsg(lang === "en" ? "Camera access denied." : "Acceso a cámara denegado.");
+      stopCamera();
+      setErrorMsg(en ? "Camera access denied." : "Acceso a cámara denegado.");
       setMode("error");
     }
   }
 
-  async function captureAndOCR() {
-    if (!photoVideoRef.current) return;
-    const video = photoVideoRef.current;
-    const canvas = document.createElement("canvas");
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    ctx.drawImage(video, 0, 0);
-    const dataUrl = canvas.toDataURL("image/jpeg", 0.95);
-    setCapturedImage(dataUrl);
-    stopPhotoCamera();
+  // Runs several passes (different crops and filters) and stops at the first verified VIN
+  async function runOCR(passes: { canvas: HTMLCanvasElement; psm: string }[]) {
     setMode("ocr");
-    setOcrProgress(0);
-    setOcrStatus(lang === "en" ? "Loading text reader..." : "Cargando lector de texto...");
-
+    setOcrProgress(5);
+    setOcrStatus(en ? "Loading text reader..." : "Cargando lector de texto...");
     try {
-      const Tesseract = await import("tesseract.js");
-      const worker = await Tesseract.createWorker("eng", 1, {
-        logger: (m: any) => {
-          if (m.status === "recognizing text") {
-            setOcrProgress(Math.round(m.progress * 100));
-            setOcrStatus(lang === "en" ? "Reading VIN from photo..." : "Leyendo VIN de la foto...");
-          } else if (m.status === "loading tesseract core") {
-            setOcrStatus(lang === "en" ? "Loading engine..." : "Cargando motor...");
-            setOcrProgress(10);
-          } else if (m.status === "initializing api") {
-            setOcrStatus(lang === "en" ? "Initializing..." : "Inicializando...");
-            setOcrProgress(30);
-          }
-        },
-      });
-
-      setOcrStatus(lang === "en" ? "Scanning for VIN..." : "Buscando VIN...");
-      const { data: { text } } = await worker.recognize(dataUrl);
-      await worker.terminate();
-
-      const found = extractVIN(text);
-      if (found) {
-        lookupVIN(found);
+      const worker = await getOcrWorker();
+      let bestGuess: string | null = null;
+      for (let i = 0; i < passes.length; i++) {
+        setOcrStatus(en ? `Reading VIN (try ${i + 1} of ${passes.length})...` : `Leyendo VIN (intento ${i + 1} de ${passes.length})...`);
+        await worker.setParameters({ tessedit_pageseg_mode: passes[i].psm } as any);
+        const { data } = await worker.recognize(passes[i].canvas);
+        const hit = findVIN(data.text || "");
+        if (hit?.verified) { lookupVIN(hit.vin); return; }
+        if (hit && !bestGuess) bestGuess = hit.vin;
+      }
+      setMode("manual");
+      if (bestGuess) {
+        setManualInput(bestGuess);
+        setErrorMsg(txt.checkGuess);
       } else {
-        // VIN not found — show manual with pre-notice
-        setMode("manual");
-        setErrorMsg(lang === "en"
-          ? "Couldn't read a VIN from the photo. Try again with better lighting or enter manually."
-          : "No se encontró un VIN en la foto. Intenta con mejor iluminación o ingrésalo manualmente.");
+        setErrorMsg(en
+          ? "Couldn't read a VIN from the photo. Get closer so the VIN fills the box, avoid glare, or enter it manually."
+          : "No se encontró un VIN en la foto. Acércate para que el VIN llene el cuadro, evita el reflejo o ingrésalo manualmente.");
       }
     } catch {
       setMode("manual");
-      setErrorMsg(lang === "en" ? "OCR failed. Please enter the VIN manually." : "Error al leer. Ingresa el VIN manualmente.");
+      setErrorMsg(en ? "OCR failed. Please enter the VIN manually." : "Error al leer. Ingresa el VIN manualmente.");
     }
   }
 
+  async function captureAndOCR() {
+    const video = photoVideoRef.current;
+    if (!video || !video.videoWidth) return;
+    const full = cropCanvas(video, 0, 0, video.videoWidth, video.videoHeight);
+    const r = photoBoxRef.current ? guideRectInVideo(video, photoBoxRef.current) : { x: 0, y: 0, w: full.width, h: full.height };
+    const roi = cropCanvas(full, r.x, r.y, r.w, r.h);
+    setCapturedImage(roi.toDataURL("image/jpeg", 0.9));
+    stopCamera();
+
+    // A door sticker photo might also have a readable barcode, try that first
+    try {
+      const decode = await makeBarcodeReader();
+      const bc = (await decode(roi)) || (await decode(full));
+      if (bc && isValidVIN(bc)) { lookupVIN(bc); return; }
+    } catch {}
+
+    runOCR([
+      { canvas: prepForOCR(roi, false), psm: "7" },  // single line, contrast boosted
+      { canvas: prepForOCR(roi, true), psm: "7" },   // single line, black & white
+      { canvas: prepForOCR(roi, false), psm: "6" },  // block of text (VIN split over lines)
+    ]);
+  }
+
+  // Photo from the phone's own camera app: full resolution and real autofocus
+  async function handleFile(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    stopCamera();
+    getOcrWorker().catch(() => {});
+    try {
+      const img = await loadImage(file);
+      const maxSide = 2400;
+      const s = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
+      const full = document.createElement("canvas");
+      full.width = Math.round(img.naturalWidth * s);
+      full.height = Math.round(img.naturalHeight * s);
+      full.getContext("2d")!.drawImage(img, 0, 0, full.width, full.height);
+      setCapturedImage(full.toDataURL("image/jpeg", 0.8));
+
+      try {
+        const decode = await makeBarcodeReader();
+        const bc = await decode(full);
+        if (bc && isValidVIN(bc)) { lookupVIN(bc); return; }
+      } catch {}
+
+      // Center band, where people usually aim
+      const band = cropCanvas(full, 0, full.height * 0.3, full.width, full.height * 0.4);
+      runOCR([
+        { canvas: prepForOCR(band, false, 2000), psm: "11" }, // sparse text
+        { canvas: prepForOCR(full, false, 2000), psm: "11" },
+        { canvas: prepForOCR(full, true, 2000), psm: "11" },
+      ]);
+    } catch {
+      setMode("manual");
+      setErrorMsg(en ? "Couldn't open that photo. Enter the VIN manually." : "No se pudo abrir la foto. Ingresa el VIN manualmente.");
+    }
+  }
+
+  /* ---------- lookup ---------- */
   async function lookupVIN(v: string) {
     setVin(v);
     setMode("loading");
@@ -218,40 +554,59 @@ export default function ScanPage() {
       const data = await res.json();
       const parsed = parseNHTSA(data.Results);
       if (!parsed.make || !parsed.year) {
-        setErrorMsg(lang === "en" ? "Invalid VIN or vehicle not found." : "VIN inválido o vehículo no encontrado.");
-        setMode("error"); return;
+        setManualInput(v);
+        setErrorMsg(en ? "That VIN didn't match a vehicle. Double check it and fix any wrong characters." : "Ese VIN no coincide con un vehículo. Revísalo y corrige cualquier error.");
+        setMode("manual"); return;
       }
       setDecoded(parsed);
       setMode("result");
     } catch {
-      setErrorMsg(lang === "en" ? "Network error. Check your connection." : "Error de red. Verifica tu conexión.");
+      setErrorMsg(en ? "Network error. Check your connection." : "Error de red. Verifica tu conexión.");
       setMode("error");
     }
   }
 
   function reset() {
-    stopCamera(); stopPhotoCamera();
+    stopCamera();
     setMode("idle"); setVin(""); setManualInput(""); setDecoded(null);
     setErrorMsg(""); setOcrProgress(0); setOcrStatus(""); setCapturedImage(null);
   }
 
   const inventoryMatch = vin ? vehicles.find((v) => v.vin?.toUpperCase() === vin.toUpperCase()) : null;
   const rows = decoded ? [
-    { label: lang === "en" ? "Year" : "Año", value: decoded.year },
-    { label: lang === "en" ? "Make" : "Marca", value: decoded.make },
-    { label: lang === "en" ? "Model" : "Modelo", value: decoded.model },
-    { label: lang === "en" ? "Trim" : "Versión", value: decoded.trim },
-    { label: lang === "en" ? "Engine" : "Motor", value: decoded.engine },
-    { label: lang === "en" ? "Body Style" : "Carrocería", value: decoded.bodyStyle },
-    { label: lang === "en" ? "Drive Type" : "Tracción", value: decoded.driveType },
-    { label: lang === "en" ? "Transmission" : "Transmisión", value: decoded.transmission },
-    { label: lang === "en" ? "Doors" : "Puertas", value: decoded.doors },
-    { label: lang === "en" ? "Fuel" : "Combustible", value: decoded.fuel },
+    { label: en ? "Year" : "Año", value: decoded.year },
+    { label: en ? "Make" : "Marca", value: decoded.make },
+    { label: en ? "Model" : "Modelo", value: decoded.model },
+    { label: en ? "Trim" : "Versión", value: decoded.trim },
+    { label: en ? "Engine" : "Motor", value: decoded.engine },
+    { label: en ? "Body Style" : "Carrocería", value: decoded.bodyStyle },
+    { label: en ? "Drive Type" : "Tracción", value: decoded.driveType },
+    { label: en ? "Transmission" : "Transmisión", value: decoded.transmission },
+    { label: en ? "Doors" : "Puertas", value: decoded.doors },
+    { label: en ? "Fuel" : "Combustible", value: decoded.fuel },
   ].filter((r) => r.value) : [];
+
+  const manualValid = manualInput.length === 17 && isValidVIN(manualInput);
+
+  const corners = (color: string) => (
+    <>
+      <div className={`absolute top-0 left-0 w-6 h-6 border-t-4 border-l-4 ${color} rounded-tl-md`} />
+      <div className={`absolute top-0 right-0 w-6 h-6 border-t-4 border-r-4 ${color} rounded-tr-md`} />
+      <div className={`absolute bottom-0 left-0 w-6 h-6 border-b-4 border-l-4 ${color} rounded-bl-md`} />
+      <div className={`absolute bottom-0 right-0 w-6 h-6 border-b-4 border-r-4 ${color} rounded-br-md`} />
+    </>
+  );
+
+  const torchButton = torchAvailable && (
+    <button onClick={toggleTorch}
+      className={`absolute top-3 right-3 px-3 py-2 rounded-full text-sm font-semibold backdrop-blur transition ${torchOn ? "bg-yellow-300 text-gray-900" : "bg-black/50 text-white"}`}>
+      🔦 {txt.torch}
+    </button>
+  );
 
   return (
     <main className="min-h-screen bg-white text-gray-900 px-4 py-6 max-w-lg mx-auto">
-      <canvas ref={canvasRef} className="hidden" />
+      <input ref={fileInputRef} type="file" accept="image/*" capture="environment" className="hidden" onChange={handleFile} />
 
       {/* Header */}
       <div className="flex items-center gap-3 mb-6">
@@ -305,20 +660,21 @@ export default function ScanPage() {
       {/* BARCODE CAMERA */}
       {mode === "camera" && (
         <div className="flex flex-col gap-4">
-          <div className="relative rounded-2xl overflow-hidden bg-black w-full" style={{ aspectRatio: "4/3" }}>
+          <div className="relative rounded-2xl overflow-hidden bg-black w-full" style={{ aspectRatio: "3/4" }}>
             <video ref={videoRef} className="w-full h-full object-cover" playsInline muted autoPlay />
             <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-              <div className="w-72 h-24 relative">
-                <div className="absolute top-0 left-0 w-5 h-5 border-t-4 border-l-4 border-red-500 rounded-tl-md" />
-                <div className="absolute top-0 right-0 w-5 h-5 border-t-4 border-r-4 border-red-500 rounded-tr-md" />
-                <div className="absolute bottom-0 left-0 w-5 h-5 border-b-4 border-l-4 border-red-500 rounded-bl-md" />
-                <div className="absolute bottom-0 right-0 w-5 h-5 border-b-4 border-r-4 border-red-500 rounded-br-md" />
+              <div ref={scanBoxRef} className="relative" style={{ width: "88%", height: "30%" }}>
+                {corners("border-red-500")}
                 <div className="absolute inset-x-4 top-1/2 h-0.5 bg-red-500/70 animate-pulse" />
               </div>
             </div>
+            {torchButton}
           </div>
           <p className="text-center text-sm text-gray-500">{txt.scanning}</p>
-          <button onClick={() => { stopCamera(); reset(); }}
+          {scanHint && (
+            <div className="rounded-2xl bg-yellow-50 border border-yellow-200 px-4 py-3 text-sm text-yellow-800">{scanHint}</div>
+          )}
+          <button onClick={reset}
             className="w-full border-2 border-gray-200 text-gray-700 font-semibold py-3 rounded-2xl hover:bg-gray-50 transition">
             {txt.cancel}
           </button>
@@ -328,24 +684,25 @@ export default function ScanPage() {
       {/* PHOTO CAMERA */}
       {mode === "photo" && (
         <div className="flex flex-col gap-4">
-          <div className="relative rounded-2xl overflow-hidden bg-black w-full" style={{ aspectRatio: "4/3" }}>
+          <div className="relative rounded-2xl overflow-hidden bg-black w-full" style={{ aspectRatio: "3/4" }}>
             <video ref={photoVideoRef} className="w-full h-full object-cover" playsInline muted autoPlay />
-            {/* Corner guides */}
             <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-              <div className="w-64 h-16 relative">
-                <div className="absolute top-0 left-0 w-5 h-5 border-t-4 border-l-4 border-white rounded-tl-md" />
-                <div className="absolute top-0 right-0 w-5 h-5 border-t-4 border-r-4 border-white rounded-tr-md" />
-                <div className="absolute bottom-0 left-0 w-5 h-5 border-b-4 border-l-4 border-white rounded-bl-md" />
-                <div className="absolute bottom-0 right-0 w-5 h-5 border-b-4 border-r-4 border-white rounded-br-md" />
+              <div ref={photoBoxRef} className="relative" style={{ width: "90%", height: "14%" }}>
+                {corners("border-white")}
               </div>
             </div>
+            {torchButton}
           </div>
           <p className="text-center text-sm text-gray-500">{txt.photoPrompt}</p>
           <button onClick={captureAndOCR}
             className="w-full bg-gray-900 hover:bg-gray-800 text-white font-bold py-4 rounded-2xl text-lg transition">
             {txt.captureBtn}
           </button>
-          <button onClick={() => { stopPhotoCamera(); reset(); }}
+          <button onClick={() => fileInputRef.current?.click()}
+            className="w-full text-sm text-gray-600 underline underline-offset-4 py-1">
+            {txt.useCameraApp}
+          </button>
+          <button onClick={reset}
             className="w-full border-2 border-gray-200 text-gray-700 font-semibold py-3 rounded-2xl hover:bg-gray-50 transition">
             {txt.cancel}
           </button>
@@ -357,11 +714,10 @@ export default function ScanPage() {
         <div className="flex flex-col gap-6 py-8">
           {capturedImage && (
             <div className="rounded-2xl overflow-hidden border border-gray-200">
-              <img src={capturedImage} alt="Captured" className="w-full object-cover opacity-60" style={{ maxHeight: "180px" }} />
+              <img src={capturedImage} alt="Captured" className="w-full object-contain opacity-70" style={{ maxHeight: "180px" }} />
             </div>
           )}
           <div className="flex flex-col items-center gap-4">
-            {/* Animated scanner effect */}
             <div className="relative w-20 h-20">
               <div className="absolute inset-0 rounded-full border-4 border-red-100" />
               <div className="absolute inset-0 rounded-full border-4 border-red-600 border-t-transparent animate-spin" />
@@ -373,14 +729,11 @@ export default function ScanPage() {
                 <span className="text-red-600 font-bold">{ocrProgress}%</span>
               </div>
               <div className="w-full bg-gray-100 rounded-full h-3 overflow-hidden">
-                <div
-                  className="bg-red-600 h-3 rounded-full transition-all duration-300"
-                  style={{ width: `${ocrProgress}%` }}
-                />
+                <div className="bg-red-600 h-3 rounded-full transition-all duration-300" style={{ width: `${ocrProgress}%` }} />
               </div>
             </div>
             <p className="text-xs text-gray-400 text-center">
-              {lang === "en" ? "This may take a few seconds on first use" : "Esto puede tardar unos segundos la primera vez"}
+              {en ? "This may take a few seconds on first use" : "Esto puede tardar unos segundos la primera vez"}
             </p>
           </div>
         </div>
@@ -392,16 +745,32 @@ export default function ScanPage() {
           {errorMsg && (
             <div className="rounded-2xl bg-yellow-50 border border-yellow-200 px-4 py-3 text-sm text-yellow-800">{errorMsg}</div>
           )}
+          {capturedImage && errorMsg && (
+            <div className="rounded-2xl overflow-hidden border border-gray-200">
+              <img src={capturedImage} alt="Captured" className="w-full object-contain" style={{ maxHeight: "140px" }} />
+            </div>
+          )}
           <div>
             <label className="block text-sm font-semibold text-gray-700 mb-2">VIN</label>
             <input
               type="text" maxLength={17} value={manualInput}
-              onChange={(e) => setManualInput(e.target.value.toUpperCase().replace(/[^A-HJ-NPR-Z0-9]/g, ""))}
+              onChange={(e) => setManualInput(
+                e.target.value.toUpperCase().replace(/[OQ]/g, "0").replace(/I/g, "1").replace(/[^A-HJ-NPR-Z0-9]/g, "")
+              )}
               placeholder={txt.placeholder}
-              className="w-full border-2 border-gray-200 focus:border-red-500 rounded-2xl px-4 py-4 text-base font-mono tracking-widest outline-none transition"
-              autoCapitalize="characters" autoCorrect="off"
+              className={`w-full border-2 rounded-2xl px-4 py-4 text-base font-mono tracking-widest outline-none transition ${
+                manualInput.length === 17 ? (manualValid ? "border-green-500" : "border-yellow-400") : "border-gray-200 focus:border-red-500"
+              }`}
+              autoCapitalize="characters" autoCorrect="off" spellCheck={false}
             />
-            <p className="text-xs text-gray-400 mt-1 text-right">{manualInput.length}/17</p>
+            <div className="flex justify-between text-xs mt-1">
+              <span className={manualValid ? "text-green-600" : "text-yellow-700"}>
+                {manualInput.length === 17 && (manualValid
+                  ? (en ? "✓ Looks like a valid VIN" : "✓ Parece un VIN válido")
+                  : (en ? "Check digit doesn't match, one character may be off" : "El dígito de control no coincide, puede haber un error"))}
+              </span>
+              <span className="text-gray-400">{manualInput.length}/17</span>
+            </div>
           </div>
           <button onClick={() => manualInput.length === 17 && lookupVIN(manualInput)}
             disabled={manualInput.length !== 17}
@@ -439,9 +808,9 @@ export default function ScanPage() {
             <div className="rounded-2xl bg-green-50 border-2 border-green-400 p-4">
               <p className="font-bold text-green-700 text-sm mb-2">{txt.inInventory}</p>
               <p className="text-green-800 font-extrabold text-xl">
-                {inventoryMatch.price ? `$${inventoryMatch.price.toLocaleString()}` : "Call for price"}
+                {inventoryMatch.price ? `$${inventoryMatch.price.toLocaleString()}` : (en ? "Call for price" : "Llame para precio")}
               </p>
-              {inventoryMatch.down && <p className="text-green-600 text-sm">Down: ${inventoryMatch.down.toLocaleString()}</p>}
+              {inventoryMatch.down && <p className="text-green-600 text-sm">{en ? "Down" : "Enganche"}: ${inventoryMatch.down.toLocaleString()}</p>}
               <Link href={`/inventory/${inventoryMatch.id}`}
                 className="mt-3 inline-flex items-center justify-center w-full bg-green-600 hover:bg-green-700 text-white font-bold py-3 rounded-xl transition">
                 {txt.viewListing}
@@ -471,7 +840,7 @@ export default function ScanPage() {
         <div className="flex flex-col gap-4">
           <div className="rounded-2xl bg-red-50 border border-red-200 p-5 text-center">
             <p className="text-3xl mb-2">⚠️</p>
-            <p className="font-bold text-red-700">{lang === "en" ? "Something went wrong" : "Algo salió mal"}</p>
+            <p className="font-bold text-red-700">{en ? "Something went wrong" : "Algo salió mal"}</p>
             <p className="text-sm text-red-500 mt-1">{errorMsg}</p>
           </div>
           <button onClick={reset} className="w-full bg-red-600 hover:bg-red-700 text-white font-bold py-4 rounded-2xl transition">
