@@ -59,6 +59,27 @@ function plausible(vin: string): boolean {
   return VIN_CHARS.test(vin) && !/[UZ0]/.test(vin[9]);
 }
 
+// Pairs of characters OCR mixes up most often on VIN stickers and plates
+const SWAPS: Record<string, string[]> = {
+  "2": ["Z"], Z: ["2"], "5": ["S"], S: ["5"], "8": ["B"], B: ["8"],
+  "0": ["D"], D: ["0"], "6": ["G"], G: ["6"], "1": ["L", "T"], L: ["1"],
+  "7": ["T"], T: ["7", "1"], "4": ["A"], A: ["4"],
+};
+
+// If exactly ONE single-character swap makes the check digit pass, return it.
+// Used only to pre-fill the box for the user to confirm, never to auto-lookup.
+function suggestFix(vin: string): string | null {
+  if (vin.length !== 17) return null;
+  const fixes = new Set<string>();
+  for (let i = 0; i < 17; i++) {
+    for (const a of SWAPS[vin[i]] || []) {
+      const v = vin.slice(0, i) + a + vin.slice(i + 1);
+      if (plausible(v) && isValidVIN(v)) fixes.add(v);
+    }
+  }
+  return fixes.size === 1 ? [...fixes][0] : null;
+}
+
 // VINs never contain I, O or Q, so those are always misreads of 1 / 0
 function normalize(t: string) {
   return t.toUpperCase().replace(/[OQ]/g, "0").replace(/I/g, "1");
@@ -90,12 +111,31 @@ function vinCandidates(text: string): string[][] {
   return [t1, t2, t3];
 }
 
+// How much a string looks like a VIN (higher is better, -1 = not a VIN)
+function vinScore(raw: string): number {
+  const w = normalize(raw).replace(/[^A-Z0-9]/g, "");
+  if (w.length < 15 || w.length > 19) return -1;
+  const digits = (w.match(/[0-9]/g) || []).length;
+  if (digits < 4) return -1; // "GVWRGAWRFRT..." style junk
+  let score = Math.min(digits, 12);
+  if (w.length === 17) score += 6;
+  if (/[0-9]{4}$/.test(w)) score += 5; // last characters of a VIN are numbers
+  if (w.length === 17 && plausible(w)) score += 3;
+  if (w.length === 17 && plausible(w) && isValidVIN(w)) score += 100;
+  return score;
+}
+
 // Returns a verified VIN, or a best guess the user can fix by hand
-function findVIN(text: string): { vin: string; verified: boolean } | null {
+function findVIN(text: string): { vin: string; verified: boolean; score: number } | null {
   const [t1, t2, t3] = vinCandidates(text);
-  for (const c of [...t1, ...t2, ...t3]) if (plausible(c) && isValidVIN(c)) return { vin: c, verified: true };
-  const guess = [...t1, ...t2].find((c) => VIN_CHARS.test(c));
-  return guess ? { vin: guess, verified: false } : null;
+  const all = [...t1, ...t2, ...t3];
+  for (const c of all) if (plausible(c) && isValidVIN(c)) return { vin: c, verified: true, score: 1000 };
+  let best: { vin: string; verified: boolean; score: number } | null = null;
+  for (const c of all) {
+    const sc = vinScore(c);
+    if (sc > 0 && (!best || sc > best.score)) best = { vin: c, verified: false, score: sc };
+  }
+  return best;
 }
 
 // Barcodes on imported cars often start with an extra "I"
@@ -261,6 +301,9 @@ export default function ScanPage() {
     slowHint: en
       ? "Not catching it? Move a little closer or farther, turn on the flashlight, or avoid glare."
       : "¿No lo detecta? Acércate o aléjate un poco, prende la linterna o evita el reflejo.",
+    checkFixed: en
+      ? "We read this from the photo and fixed one character that's easy to misread. Make sure it matches the vehicle, then tap Look Up."
+      : "Leímos esto de la foto y corregimos un carácter fácil de confundir. Verifica que coincida con el vehículo y toca Buscar.",
     checkGuess: en
       ? "We read this from the photo but couldn't fully confirm it. Check it against the vehicle and fix any wrong characters."
       : "Leímos esto de la foto pero no pudimos confirmarlo. Compáralo con el vehículo y corrige cualquier error.",
@@ -425,7 +468,7 @@ export default function ScanPage() {
       const Tesseract = await import("tesseract.js");
       const worker = await Tesseract.createWorker("eng", 1, {
         logger: (m: any) => {
-          if (m.status === "recognizing text") setOcrProgress(Math.round(30 + m.progress * 70));
+          if (m.status === "recognizing text") setOcrProgress(Math.round(10 + m.progress * 90));
         },
       });
       await worker.setParameters({
@@ -455,26 +498,89 @@ export default function ScanPage() {
     }
   }
 
-  // Runs several passes (different crops and filters) and stops at the first verified VIN
-  async function runOCR(passes: { canvas: HTMLCanvasElement; psm: string }[]) {
+  // Reads a VIN from an image in up to 3 steps, stopping as soon as one passes the check digit:
+  //  1) if it's already a tight crop of one line, read it as a single line
+  //  2) read the whole image, find the words that look most like a VIN
+  //  3) zoom in on just those words and read them again
+  async function readVIN(base: HTMLCanvasElement, isLine: boolean): Promise<{ vin: string; verified: boolean; score: number } | null> {
+    const worker = await getOcrWorker();
+    const WL = "ABCDEFGHJKLMNPRSTUVWXYZ0123456789";
+    let best: { vin: string; verified: boolean; score: number } | null = null;
+    const keep = (h: ReturnType<typeof findVIN>) => { if (h && (!best || h.score > best.score)) best = h; return h?.verified; };
+    let step = 0;
+    const status = (total: number) => {
+      step++;
+      setOcrStatus(en ? `Reading VIN (step ${step} of ${total})...` : `Leyendo VIN (paso ${step} de ${total})...`);
+    };
+    const total = (isLine ? 2 : 0) + 2 * 4;
+
+    const variants = [prepForOCR(base, false, isLine ? 1600 : 2000), prepForOCR(base, true, isLine ? 1600 : 2000)];
+
+    if (isLine) {
+      for (const v of variants) {
+        status(total);
+        await worker.setParameters({ tessedit_char_whitelist: WL, tessedit_pageseg_mode: "7" } as any);
+        const { data } = await worker.recognize(v);
+        if (keep(findVIN(data.text || ""))) return best;
+      }
+    }
+
+    for (const v of variants) {
+      status(total);
+      await worker.setParameters({ tessedit_char_whitelist: "", tessedit_pageseg_mode: "11" } as any);
+      const { data } = await worker.recognize(v, {}, { text: true, blocks: true } as any);
+      if (keep(findVIN(data.text || ""))) return best;
+
+      // Collect words with their position, then score single words and runs of 2-3 words on the same line
+      type T = { text: string; x0: number; y0: number; x1: number; y1: number; score: number };
+      const targets: T[] = [];
+      for (const block of (data as any).blocks || []) {
+        for (const para of block.paragraphs || []) {
+          for (const line of para.lines || []) {
+            const words = (line.words || []) as any[];
+            for (let i = 0; i < words.length; i++) {
+              let text = "";
+              let bb = { ...words[i].bbox };
+              for (let j = i; j < Math.min(words.length, i + 3); j++) {
+                text += String(words[j].text).toUpperCase().replace(/[^A-Z0-9]/g, "");
+                bb = { x0: Math.min(bb.x0, words[j].bbox.x0), y0: Math.min(bb.y0, words[j].bbox.y0), x1: Math.max(bb.x1, words[j].bbox.x1), y1: Math.max(bb.y1, words[j].bbox.y1) };
+                const sc = vinScore(text);
+                if (sc > 0) targets.push({ text, ...bb, score: sc });
+              }
+            }
+          }
+        }
+      }
+      targets.sort((p, q) => q.score - p.score);
+
+      // Zoom in on the top 3 and read each as one clean line
+      for (const t of targets.slice(0, 3)) {
+        status(total);
+        const h = t.y1 - t.y0, w = t.x1 - t.x0;
+        const x = Math.max(0, t.x0 - h * 0.6), y = Math.max(0, t.y0 - h * 0.5);
+        const crop = cropCanvas(v, x, y, Math.min(v.width - x, w + h * 1.2), Math.min(v.height - y, h * 2));
+        await worker.setParameters({ tessedit_char_whitelist: WL, tessedit_pageseg_mode: "7" } as any);
+        const { data: d2 } = await worker.recognize(prepForOCR(crop, false, 1400));
+        if (keep(findVIN(d2.text || ""))) return best;
+        const { data: d3 } = await worker.recognize(prepForOCR(crop, true, 1400));
+        if (keep(findVIN(d3.text || ""))) return best;
+      }
+    }
+    return best;
+  }
+
+  async function runOCR(base: HTMLCanvasElement, isLine: boolean) {
     setMode("ocr");
     setOcrProgress(5);
     setOcrStatus(en ? "Loading text reader..." : "Cargando lector de texto...");
     try {
-      const worker = await getOcrWorker();
-      let bestGuess: string | null = null;
-      for (let i = 0; i < passes.length; i++) {
-        setOcrStatus(en ? `Reading VIN (try ${i + 1} of ${passes.length})...` : `Leyendo VIN (intento ${i + 1} de ${passes.length})...`);
-        await worker.setParameters({ tessedit_pageseg_mode: passes[i].psm } as any);
-        const { data } = await worker.recognize(passes[i].canvas);
-        const hit = findVIN(data.text || "");
-        if (hit?.verified) { lookupVIN(hit.vin); return; }
-        if (hit && !bestGuess) bestGuess = hit.vin;
-      }
+      const hit = await readVIN(base, isLine);
+      if (hit?.verified) { lookupVIN(hit.vin); return; }
       setMode("manual");
-      if (bestGuess) {
-        setManualInput(bestGuess);
-        setErrorMsg(txt.checkGuess);
+      if (hit) {
+        const fixed = suggestFix(hit.vin);
+        setManualInput(fixed || hit.vin);
+        setErrorMsg(fixed ? txt.checkFixed : txt.checkGuess);
       } else {
         setErrorMsg(en
           ? "Couldn't read a VIN from the photo. Get closer so the VIN fills the box, avoid glare, or enter it manually."
@@ -502,11 +608,7 @@ export default function ScanPage() {
       if (bc && isValidVIN(bc)) { lookupVIN(bc); return; }
     } catch {}
 
-    runOCR([
-      { canvas: prepForOCR(roi, false), psm: "7" },  // single line, contrast boosted
-      { canvas: prepForOCR(roi, true), psm: "7" },   // single line, black & white
-      { canvas: prepForOCR(roi, false), psm: "6" },  // block of text (VIN split over lines)
-    ]);
+    runOCR(roi, true);
   }
 
   // Photo from the phone's own camera app: full resolution and real autofocus
@@ -532,13 +634,7 @@ export default function ScanPage() {
         if (bc && isValidVIN(bc)) { lookupVIN(bc); return; }
       } catch {}
 
-      // Center band, where people usually aim
-      const band = cropCanvas(full, 0, full.height * 0.3, full.width, full.height * 0.4);
-      runOCR([
-        { canvas: prepForOCR(band, false, 2000), psm: "11" }, // sparse text
-        { canvas: prepForOCR(full, false, 2000), psm: "11" },
-        { canvas: prepForOCR(full, true, 2000), psm: "11" },
-      ]);
+      runOCR(full, false);
     } catch {
       setMode("manual");
       setErrorMsg(en ? "Couldn't open that photo. Enter the VIN manually." : "No se pudo abrir la foto. Ingresa el VIN manualmente.");
